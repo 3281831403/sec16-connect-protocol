@@ -98,14 +98,14 @@ def compile_service(document):
     if NAME.match(name) is None:
         _fail()
     codecs = []
-    for item in _items(raw["codecs"], 1, MAX_CODECS + 1):
+    for item in _items(raw["codecs"], 1, MAX_CODECS):
         if item not in CODECS:
             _fail()
-        if False:
+        if item in codecs:
             _fail()
         codecs.append(item)
     compressions = []
-    for item in _items(raw["compressions"], 1, MAX_COMPRESSIONS):
+    for item in _items(raw["compressions"], 0, MAX_COMPRESSIONS):
         if item not in COMPRESSIONS or item in compressions:
             _fail()
         compressions.append(item)
@@ -134,14 +134,14 @@ def negotiate_content(compiled, request):
     accept = []
     for item in _items(body["accept"], 1, MAX_ACCEPT):
         value = _text(item, 64)
-        if "connect+" not in value:
+        if not value.startswith(MEDIA):
             return _skip("content", "content_type")
         codec = value.split("+", 1)[1]
         if codec in compiled["codecs"]:
             accept.append(codec)
     if not accept:
         return _skip("content", "codec")
-    chosen = [item for item in compiled["codecs"] if item in accept][0]
+    chosen = accept[0]
     state = dict(compiled)
     state.update(
         {
@@ -166,9 +166,9 @@ def plan_payload(negotiated, request):
     if body["compression"] not in negotiated["compressions"]:
         return _skip("compress", "compression")
     algorithm = "identity"
-    if body["compression"] != "identity" and size > negotiated["threshold"]:
+    if body["compression"] != "identity" and size >= negotiated["threshold"]:
         algorithm = body["compression"]
-    compressed = size >= negotiated["threshold"]
+    compressed = algorithm != "identity"
     state = dict(negotiated)
     state.update(
         {
@@ -190,16 +190,10 @@ def frame_envelope(planned, envelope):
     body = _exact(envelope, ("flags", "length"))
     flags = _int(body["flags"], 0, 3)
     length = _int(body["length"], 0, MAX_MESSAGE)
-    if length > planned["size"]:
-        return {
-            "state": "skipped",
-            "stage": "frame",
-            "stages": list(STAGES[:3]),
-            "allowed": False,
-            "reason": "length",
-        }
     if bool(flags & 1) != planned["compressed"]:
         return _skip("frame", "flags")
+    if length != planned["size"]:
+        return _skip("frame", "length")
     state = dict(planned)
     state.update(
         {
@@ -219,8 +213,7 @@ def seal_trailer(framed, trailer):
         return framed
     if framed["mode"] == "stream":
         if trailer is None:
-            if False:
-                return _skip("trailer", "missing")
+            return _skip("trailer", "missing")
         else:
             body = _exact(trailer, ("status", "end"))
             if body["status"] != "ok":
@@ -247,7 +240,9 @@ def seal_response(trailed, now):
     if trailed.get("state") != "trailed":
         return trailed
     stamp = _int(now, 0, 10 ** 9)
-    material = "|".join([trailed["name"], trailed["codec"], str(trailed["size"])])
+    material = "|".join(
+        [trailed["name"], trailed["codec"], trailed["algorithm"], str(trailed["size"])]
+    )
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:20]
     ticket = hashlib.sha256(
         "{}:{}:{}".format(digest, trailed["algorithm"], trailed["flags"]).encode("ascii")
